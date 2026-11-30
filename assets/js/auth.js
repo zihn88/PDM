@@ -58,11 +58,77 @@ window.PDM_AUTH = (function() {
     window.location.href = 'login.html';
   }
 
+  var _bootstrapPromise = null;
+
+  function applyBootstrapData(boot) {
+    if (!boot) return null;
+    if (boot.user) {
+      localStorage.setItem(PDM_CONFIG.STORAGE_KEYS.SESSION_USER, JSON.stringify(boot.user));
+      applyUserToShell(boot.user);
+    }
+    if (window.PDM_API && typeof PDM_API.seedCache === 'function') {
+      if (boot.dashboard) {
+        PDM_API.seedCache('dashboard.stats', {}, boot.dashboard);
+        // Fast-path data kosong: seed halaman daftar dokumen aktif & arsip agar pindah menu langsung 0 ms
+        if (boot.dashboard.isEmpty === true || Number(boot.dashboard.totalAllDocuments || 0) === 0) {
+          var emptyPage = {
+            items: [],
+            pagination: { page: 1, limit: 10, totalItems: 0, totalPages: 1 }
+          };
+          PDM_API.seedCache('documents.list', {
+            status: 'ACTIVE', page: 1, limit: 10, sortBy: 'CreatedAt', sortDir: 'DESC'
+          }, emptyPage);
+          PDM_API.seedCache('documents.list', {
+            status: 'ARCHIVED', page: 1, limit: 10, sortBy: 'UpdatedAt', sortDir: 'DESC'
+          }, emptyPage);
+        }
+      }
+      if (Array.isArray(boot.categories)) {
+        PDM_API.seedCache('categories.list', {}, boot.categories);
+      }
+      if (Array.isArray(boot.users)) {
+        PDM_API.seedCache('users.list', {}, boot.users);
+      }
+      if (boot.backupOverview) {
+        PDM_API.seedCache('backup.overview', {}, boot.backupOverview);
+      }
+    }
+    return boot;
+  }
+
+  /**
+   * Memuat paket bootstrap awal (validasi sesi + dashboard + kategori + data ringan) dalam 1x request GAS.
+   * Dilengkapi fallback otomatis ke auth.me apabila deployment backend GAS belum mendukung app.bootstrap.
+   */
+  function runAppBootstrap() {
+    if (_bootstrapPromise) return _bootstrapPromise;
+    _bootstrapPromise = PDM_API.request('app.bootstrap', {}).then(function(boot) {
+      return applyBootstrapData(boot);
+    }).catch(function(err) {
+      var msg = (err && err.message) ? String(err.message) : '';
+      // Fallback kompatibilitas jika backend lama belum memiliki action app.bootstrap
+      if (msg.indexOf('tidak dikenali') !== -1 || msg.indexOf('app.bootstrap') !== -1) {
+        return PDM_API.request('auth.me', {}).then(function(me) {
+          if (me && me.user) {
+            localStorage.setItem(PDM_CONFIG.STORAGE_KEYS.SESSION_USER, JSON.stringify(me.user));
+            applyUserToShell(me.user);
+          }
+          return me;
+        });
+      }
+      throw err;
+    });
+    return _bootstrapPromise;
+  }
+
+  function getBootstrapPromise() {
+    return _bootstrapPromise;
+  }
+
   /**
    * Memverifikasi sesi di halaman utama (index.html)
    * dan menerapkan pembatasan menu sesuai Role (ADMIN vs USER).
-   * Menggunakan fast-boot dengan cachedUser agar tidak terjadi waterfall 2x request GAS saat startup,
-   * sembari tetap memvalidasi sesi di latar belakang (dan seluruh endpoint backend tetap zero-trust).
+   * Menggunakan single-request app.bootstrap + fast-boot cachedUser agar tidak terjadi waterfall 2x request GAS saat startup.
    */
   async function guardMainApp() {
     initTheme();
@@ -76,23 +142,17 @@ window.PDM_AUTH = (function() {
     var cachedUser = getCachedUser();
     if (cachedUser && cachedUser.UserID && cachedUser.Role) {
       applyUserToShell(cachedUser);
-      // Verifikasi sesi & sinkronisasi profil terbaru di background (non-blocking)
-      PDM_API.request('auth.me', {}).then(function(me) {
-        if (me && me.user) {
-          localStorage.setItem(PDM_CONFIG.STORAGE_KEYS.SESSION_USER, JSON.stringify(me.user));
-          applyUserToShell(me.user);
-        }
-      }).catch(function(err) {
+      // Jalankan 1x bootstrap terpadu di background (dipakai bersama oleh dashboard.js tanpa request dobel)
+      runAppBootstrap().catch(function() {
         // Jika UNAUTHORIZED, api.js sudah otomatis mengarahkan ke login.html?expired=1
       });
       return cachedUser;
     }
 
     try {
-      var me = await PDM_API.request('auth.me', {});
-      var user = me.user;
-      localStorage.setItem(PDM_CONFIG.STORAGE_KEYS.SESSION_USER, JSON.stringify(user));
-      applyUserToShell(user);
+      var boot = await runAppBootstrap();
+      var user = boot && boot.user ? boot.user : null;
+      if (!user) throw new Error('Data pengguna tidak ditemukan.');
       return user;
     } catch (err) {
       localStorage.removeItem(PDM_CONFIG.STORAGE_KEYS.SESSION_TOKEN);
@@ -259,6 +319,7 @@ window.PDM_AUTH = (function() {
     login: login,
     logout: logout,
     guardMainApp: guardMainApp,
+    getBootstrapPromise: getBootstrapPromise,
     navigateTo: navigateTo
   };
 

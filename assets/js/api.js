@@ -299,57 +299,180 @@ window.PDM_API = (function() {
   }
 
   // ============================================================================
-  // SMART IN-MEMORY CACHE (STALE-WHILE-REVALIDATE)
-  // Menghadirkan respon instan (0 ms) saat berpindah antar menu
+  // SMART IN-MEMORY + SESSION CACHE (STALE-WHILE-REVALIDATE + KEY NORMALIZATION)
+  // Menghadirkan respon instan (0 ms) saat berpindah antar menu tanpa kebocoran antar-user
   // ============================================================================
   var _memoryCache = {};
   var _inFlightRequests = {};
+  var SESSION_CACHE_PREFIX = 'pdm_apicache_v1_';
 
   var CACHEABLE_ACTIONS = {
-    'dashboard.stats': 45000,       // 45 detik
+    'dashboard.stats': 120000,      // 2 menit
     'categories.list': 300000,      // 5 menit
-    'users.list': 120000,           // 2 menit
-    'documents.list': 30000,        // 30 detik
-    'settings.get': 120000,         // 2 menit
-    'backup.status': 30000          // 30 detik
+    'users.list': 180000,           // 3 menit
+    'documents.list': 120000,       // 2 menit
+    'settings.get': 180000,         // 3 menit
+    'backup.overview': 120000,      // 2 menit
+    'backup.status': 120000         // kompatibilitas alias
   };
+
+  function getSessionStorageBucketKey() {
+    var tok = localStorage.getItem(PDM_CONFIG.STORAGE_KEYS.SESSION_TOKEN) || '';
+    if (!tok) return '';
+    // Gunakan potongan akhir token agar terikat sesi aktif saat ini (isolasi antar akun)
+    return SESSION_CACHE_PREFIX + tok.slice(-16);
+  }
+
+  function clearSessionStorageCache() {
+    try {
+      for (var i = sessionStorage.length - 1; i >= 0; i--) {
+        var k = sessionStorage.key(i);
+        if (k && k.indexOf(SESSION_CACHE_PREFIX) === 0) {
+          sessionStorage.removeItem(k);
+        }
+      }
+    } catch (e) {}
+  }
+
+  function readSessionCacheMap() {
+    var bucketKey = getSessionStorageBucketKey();
+    if (!bucketKey) return null;
+    try {
+      var raw = sessionStorage.getItem(bucketKey);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function writeSessionCacheEntry(key, entry) {
+    var bucketKey = getSessionStorageBucketKey();
+    if (!bucketKey) return;
+    try {
+      var serializedEntry = JSON.stringify(entry);
+      if (serializedEntry.length > 40000) return; // Hindari payload besar di sessionStorage
+      var map = readSessionCacheMap() || {};
+      map[key] = entry;
+      sessionStorage.setItem(bucketKey, JSON.stringify(map));
+    } catch (e) {}
+  }
+
+  function removeSessionCacheByPattern(pattern) {
+    var bucketKey = getSessionStorageBucketKey();
+    if (!bucketKey) return;
+    if (!pattern) {
+      clearSessionStorageCache();
+      return;
+    }
+    try {
+      var map = readSessionCacheMap();
+      if (!map) return;
+      var changed = false;
+      Object.keys(map).forEach(function(k) {
+        if (k.indexOf(pattern) !== -1) {
+          delete map[k];
+          changed = true;
+        }
+      });
+      if (changed) {
+        sessionStorage.setItem(bucketKey, JSON.stringify(map));
+      }
+    } catch (e) {}
+  }
+
+  /**
+   * Menormalkan payload agar menu berbeda dengan kriteria filter default yang sama
+   * (misal "Dokumen Saya" & "Pencarian" tanpa filter) berbagi 1 cache key yang identik.
+   */
+  function normalizePayloadForKey(action, payload) {
+    if (!payload || typeof payload !== 'object') return {};
+    if (action === 'documents.list') {
+      var norm = {
+        status: String(payload.status || 'ACTIVE').toUpperCase(),
+        page: parseInt(payload.page, 10) || 1,
+        limit: parseInt(payload.limit, 10) || 10,
+        sortBy: String(payload.sortBy || 'CreatedAt'),
+        sortDir: String(payload.sortDir || 'DESC').toUpperCase()
+      };
+      var q = String(payload.query || '').trim();
+      if (q) norm.query = q;
+      var cat = String(payload.category || '').trim().toUpperCase();
+      if (cat && cat !== 'ALL') norm.category = cat;
+      var fmt = String(payload.format || '').trim().toUpperCase();
+      if (fmt && fmt !== 'ALL') norm.format = fmt;
+      var own = String(payload.ownerId || payload.owner || '').trim();
+      if (own && own.toUpperCase() !== 'ALL') norm.ownerId = own;
+      var bkp = String(payload.backupStatus || '').trim().toUpperCase();
+      if (bkp && bkp !== 'ALL') norm.backupStatus = bkp;
+      if (payload.dateFrom) norm.dateFrom = String(payload.dateFrom);
+      if (payload.dateTo) norm.dateTo = String(payload.dateTo);
+      return norm;
+    }
+    var keys = Object.keys(payload).sort();
+    var sortedObj = {};
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (typeof payload[k] !== 'undefined') {
+        sortedObj[k] = payload[k];
+      }
+    }
+    return sortedObj;
+  }
 
   function getCacheKey(action, payload) {
     var pStr = '';
-    if (payload && typeof payload === 'object') {
-      try {
-        pStr = JSON.stringify(payload);
-      } catch (e) {}
-    }
+    try {
+      pStr = JSON.stringify(normalizePayloadForKey(action, payload));
+    } catch (e) {}
     return action + '::' + pStr;
   }
 
-  function getFromMemoryCache(action, payload) {
+  function getCacheEntry(action, payload) {
     var key = getCacheKey(action, payload);
     var entry = _memoryCache[key];
-    if (!entry) return null;
     var now = Date.now();
-    if (now - entry.timestamp > entry.ttl) {
-      delete _memoryCache[key];
-      return null;
+    if (entry) {
+      if (now - entry.timestamp > entry.ttl) {
+        delete _memoryCache[key];
+        return null;
+      }
+      return entry;
     }
-    return entry.data;
+    // Hydrate dari sessionStorage (terikat token sesi) bila halaman baru di-refresh
+    var sMap = readSessionCacheMap();
+    if (sMap && sMap[key]) {
+      var sEntry = sMap[key];
+      if (now - sEntry.timestamp <= sEntry.ttl) {
+        _memoryCache[key] = sEntry;
+        return sEntry;
+      }
+    }
+    return null;
+  }
+
+  function getFromMemoryCache(action, payload) {
+    var entry = getCacheEntry(action, payload);
+    return entry ? entry.data : null;
   }
 
   function setMemoryCache(action, payload, data) {
     var ttl = CACHEABLE_ACTIONS[action];
     if (!ttl) return;
     var key = getCacheKey(action, payload);
-    _memoryCache[key] = {
+    var entry = {
       data: data,
       timestamp: Date.now(),
       ttl: ttl
     };
+    _memoryCache[key] = entry;
+    writeSessionCacheEntry(key, entry);
   }
 
   function invalidateCache(pattern) {
     if (!pattern) {
       _memoryCache = {};
+      clearSessionStorageCache();
       return;
     }
     var keys = Object.keys(_memoryCache);
@@ -358,26 +481,40 @@ window.PDM_API = (function() {
         delete _memoryCache[keys[i]];
       }
     }
+    removeSessionCacheByPattern(pattern);
   }
 
   function autoInvalidateOnMutation(action) {
     if (!action) return;
-    if (action.indexOf('documents.upload') === 0 || action.indexOf('documents.update') === 0 || action.indexOf('archive.') === 0 || action.indexOf('backup.') === 0) {
+    if (action === 'documents.upload' ||
+        action === 'documents.updateMetadata' ||
+        action === 'archive.archiveDocument' ||
+        action === 'archive.restoreDocument' ||
+        action === 'archive.permanentDelete' ||
+        action === 'backup.runSingle' ||
+        action === 'backup.runBatchNow' ||
+        action === 'backup.verifySingle' ||
+        action === 'backup.verifyAll' ||
+        action === 'backup.recoverPrimary') {
       invalidateCache('documents.list');
       invalidateCache('dashboard.stats');
+      invalidateCache('backup.overview');
       invalidateCache('backup.status');
-    } else if (action.indexOf('categories.') === 0) {
+      invalidateCache('users.list');
+    } else if (action === 'categories.create' || action === 'categories.delete') {
       invalidateCache('categories.list');
       invalidateCache('documents.list');
-    } else if (action.indexOf('users.') === 0) {
+    } else if (action === 'users.create' || action === 'users.update' || action === 'users.toggleStatus' || action === 'users.resetPassword') {
       invalidateCache('users.list');
       invalidateCache('dashboard.stats');
-    } else if (action.indexOf('settings.') === 0) {
+    } else if (action === 'settings.update' || action === 'settings.testDriveConnections' || action === 'settings.installTriggers' || action === 'settings.removeTriggers') {
       invalidateCache('settings.get');
       invalidateCache('dashboard.stats');
+      invalidateCache('backup.overview');
     } else if (action === 'auth.logout' || action === 'auth.login') {
       _memoryCache = {};
       _inFlightRequests = {};
+      clearSessionStorageCache();
     }
   }
 
@@ -428,6 +565,7 @@ window.PDM_API = (function() {
         if (!json.success) {
           if (json.errorCode === 'UNAUTHORIZED') {
             _memoryCache = {};
+            clearSessionStorageCache();
             localStorage.removeItem(PDM_CONFIG.STORAGE_KEYS.SESSION_TOKEN);
             localStorage.removeItem(PDM_CONFIG.STORAGE_KEYS.SESSION_USER);
             if (window.location.pathname.indexOf('login.html') === -1) {
@@ -456,15 +594,19 @@ window.PDM_API = (function() {
    */
   async function request(action, payload, options) {
     options = options || {};
-    var isCacheable = !!CACHEABLE_ACTIONS[action] && !options.bypassCache;
+    var isActionCacheable = !!CACHEABLE_ACTIONS[action];
+    var shouldReadCache = isActionCacheable && !options.bypassCache;
     var cacheKey = getCacheKey(action, payload);
 
-    // Fast-path: jika data tersedia di cache memori, kembalikan INSTAN (0 ms)
-    if (isCacheable) {
-      var cached = getFromMemoryCache(action, payload);
-      if (cached !== null) {
-        // Revalidasi di latar belakang jika diminta (dengan deduplikasi)
-        if (options.revalidate && !_inFlightRequests[cacheKey]) {
+    // Fast-path: jika data tersedia di cache memori/session, kembalikan INSTAN (0 ms)
+    if (shouldReadCache) {
+      var cachedEntry = getCacheEntry(action, payload);
+      if (cachedEntry !== null) {
+        var cached = cachedEntry.data;
+        var minAge = (typeof options.minRevalidateAgeMs === 'number') ? options.minRevalidateAgeMs : 15000;
+        var cacheAge = Date.now() - cachedEntry.timestamp;
+        // Revalidasi di latar belakang hanya jika umur cache sudah melewati minRevalidateAgeMs
+        if (options.revalidate && cacheAge >= minAge && !_inFlightRequests[cacheKey]) {
           _inFlightRequests[cacheKey] = fetchFresh(action, payload).then(function(freshData) {
             setMemoryCache(action, payload, freshData);
             if (typeof options.onRevalidate === 'function') {
@@ -487,7 +629,7 @@ window.PDM_API = (function() {
     }
 
     var promise = fetchFresh(action, payload).then(function(result) {
-      if (isCacheable) {
+      if (isActionCacheable) {
         setMemoryCache(action, payload, result);
       } else {
         autoInvalidateOnMutation(action);
@@ -495,7 +637,7 @@ window.PDM_API = (function() {
       return result;
     });
 
-    if (isCacheable) {
+    if (isActionCacheable) {
       _inFlightRequests[cacheKey] = promise;
       promise.finally(function() {
         delete _inFlightRequests[cacheKey];
@@ -804,6 +946,31 @@ window.PDM_API = (function() {
     }
 
     // --- SWITCH ACTIONS ---
+    if (action === 'app.bootstrap') {
+      var bootDash = executeEmulatorAction('dashboard.stats', token, {});
+      var bootCats = executeEmulatorAction('categories.list', token, {});
+      var bootRes = {
+        user: {
+          UserID: session.UserID,
+          Nama: session.Nama,
+          Username: session.Username,
+          Role: session.Role,
+          Status: session.Status
+        },
+        expiresAt: session.expiresAt,
+        dashboard: bootDash,
+        categories: bootCats,
+        dataVersion: String(Date.now())
+      };
+      if (session.Role === 'ADMIN') {
+        bootRes.users = executeEmulatorAction('users.list', token, {});
+        if (bootDash && (bootDash.isEmpty || Number(bootDash.totalAllDocuments || 0) === 0)) {
+          bootRes.backupOverview = executeEmulatorAction('backup.overview', token, {});
+        }
+      }
+      return bootRes;
+    }
+
     if (action === 'auth.me') {
       return { user: session, expiresAt: session.expiresAt };
     }
@@ -1510,8 +1677,9 @@ window.PDM_API = (function() {
   return {
     request: request,
     getCached: getFromMemoryCache,
+    seedCache: setMemoryCache,
     invalidateCache: invalidateCache,
-    clearCache: function() { _memoryCache = {}; },
+    clearCache: function() { _memoryCache = {}; clearSessionStorageCache(); },
     executeEmulatorAction: executeEmulatorAction,
     loadEmulatorDb: loadEmulatorDb,
     saveEmulatorDb: saveEmulatorDb

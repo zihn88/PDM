@@ -14,18 +14,50 @@
 
 window.PDM_BACKUP = (function() {
 
-  async function loadBackupCenter() {
+  var _loadSeq = 0;
+
+  async function loadBackupCenter(forceFresh) {
     var container = document.getElementById('backupCenterContainer');
     if (!container) return;
 
+    var seq = ++_loadSeq;
+    var cached = (!forceFresh && window.PDM_API && typeof PDM_API.getCached === 'function')
+      ? PDM_API.getCached('backup.overview', {})
+      : null;
+
+    if (cached) {
+      renderBackupCenter(container, cached);
+    } else if (!container.innerHTML.trim() || container.getAttribute('data-state') === 'error') {
+      container.setAttribute('data-state', 'loading');
+      container.innerHTML =
+        '<div class="card"><div class="empty-state" style="padding:36px 16px;">' +
+          '<p style="color:var(--text-secondary);font-weight:600;">Memuat status Backup Center...</p>' +
+        '</div></div>';
+    }
+
     try {
-      var data = await PDM_API.request('backup.overview', {});
+      var data = await PDM_API.request('backup.overview', {}, {
+        bypassCache: !!forceFresh,
+        revalidate: true,
+        minRevalidateAgeMs: 15000,
+        onRevalidate: function(freshData) {
+          if (seq !== _loadSeq) return;
+          renderBackupCenter(container, freshData);
+        }
+      });
+      if (seq !== _loadSeq) return;
+      container.setAttribute('data-state', 'ready');
       renderBackupCenter(container, data);
     } catch (err) {
-      container.innerHTML =
-        '<div class="card"><div class="empty-state">' +
-          '<p style="color:var(--status-red-text);font-weight:700;">' + PDM_UTILS.escapeHtml(err.message) + '</p>' +
-        '</div></div>';
+      if (seq !== _loadSeq) return;
+      if (!cached) {
+        container.setAttribute('data-state', 'error');
+        container.innerHTML =
+          '<div class="card"><div class="empty-state">' +
+            '<p style="color:var(--status-red-text);font-weight:700;">' + PDM_UTILS.escapeHtml(err.message) + '</p>' +
+            '<button class="btn btn-primary btn-sm" style="margin-top:12px;" onclick="PDM_BACKUP.loadBackupCenter(true)">Coba Lagi</button>' +
+          '</div></div>';
+      }
     }
   }
 
@@ -254,7 +286,7 @@ window.PDM_BACKUP = (function() {
       } else {
         PDM_UTILS.showToast('Backup Gagal', res.error || 'Terjadi kesalahan saat menyalin ke Drive B.', 'error');
       }
-      loadBackupCenter();
+      loadBackupCenter(true);
     } catch (err) {
       PDM_UTILS.showToast('Error Backup', err.message, 'error');
     }
@@ -269,7 +301,7 @@ window.PDM_BACKUP = (function() {
         'Diproses: ' + res.processedCount + ' dokumen (Berhasil: ' + res.successCount + ', Gagal: ' + res.failedCount + ').',
         res.failedCount === 0 ? 'success' : 'warning'
       );
-      loadBackupCenter();
+      loadBackupCenter(true);
     } catch (err) {
       PDM_UTILS.showToast('Gagal Menjalankan Batch', err.message, 'error');
     }
@@ -283,7 +315,7 @@ window.PDM_BACKUP = (function() {
         res.message,
         res.backupHealthy && res.checksumMatched ? 'success' : 'warning'
       );
-      loadBackupCenter();
+      loadBackupCenter(true);
     } catch (err) {
       PDM_UTILS.showToast('Gagal Verifikasi', err.message, 'error');
     }
@@ -298,7 +330,7 @@ window.PDM_BACKUP = (function() {
         'Diperiksa: ' + res.checkedCount + ' dokumen (' + res.validCount + ' valid, ' + res.queuedForRepair + ' dijadwalkan perbaikan otomatis).',
         res.invalidCount === 0 ? 'success' : 'warning'
       );
-      loadBackupCenter();
+      loadBackupCenter(true);
     } catch (err) {
       PDM_UTILS.showToast('Audit Gagal', err.message, 'error');
     }

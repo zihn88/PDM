@@ -13,6 +13,9 @@
 
 window.PDM_DOCUMENTS = (function() {
 
+  var _loadSeq = 0;
+  var _quickSearchTimer = null;
+
   var _state = {
     mode: 'ACTIVE', // 'ACTIVE', 'SEARCH', 'ARCHIVE'
     page: 1,
@@ -30,24 +33,52 @@ window.PDM_DOCUMENTS = (function() {
     usersCache: []
   };
 
-  async function refreshFilterMetadata(forceFresh) {
+  async function refreshFilterMetadata(forceFresh, needOwners) {
     var user = PDM_AUTH.getCachedUser();
-    // Fast-path: jika metadata sudah ada di memory cache, gunakan langsung tanpa jeda (0 ms)
-    if (!forceFresh && _state.categoriesCache && _state.categoriesCache.length > 0) {
+    var shouldLoadOwners = Boolean(needOwners && user && user.Role === 'ADMIN');
+
+    // Fast-path: gunakan cache PDM_API agar selalu sinkron dengan invalidasi mutasi (0 ms)
+    var cachedCats = (!forceFresh && window.PDM_API && typeof PDM_API.getCached === 'function')
+      ? PDM_API.getCached('categories.list', {})
+      : null;
+    var cachedUsers = (!forceFresh && shouldLoadOwners && window.PDM_API && typeof PDM_API.getCached === 'function')
+      ? PDM_API.getCached('users.list', {})
+      : null;
+
+    if (cachedCats && cachedCats.length > 0) {
+      _state.categoriesCache = cachedCats;
       populateCategoryDropdowns();
-      if (user && user.Role === 'ADMIN' && _state.usersCache && _state.usersCache.length > 0) {
-        populateOwnerDropdown();
-      }
-      return;
     }
-    try {
-      _state.categoriesCache = await PDM_API.request('categories.list', {}, { bypassCache: !!forceFresh });
-      if (user && user.Role === 'ADMIN') {
-        _state.usersCache = await PDM_API.request('users.list', {}, { bypassCache: !!forceFresh });
-      }
-    } catch (e) {}
-    populateCategoryDropdowns();
-    populateOwnerDropdown();
+    if (cachedUsers && cachedUsers.length > 0) {
+      _state.usersCache = cachedUsers;
+      populateOwnerDropdown();
+    }
+
+    var tasks = [];
+    if (forceFresh || !cachedCats) {
+      tasks.push(
+        PDM_API.request('categories.list', {}, { bypassCache: !!forceFresh })
+          .then(function(cats) {
+            _state.categoriesCache = cats || [];
+            populateCategoryDropdowns();
+          })
+          .catch(function() {})
+      );
+    }
+    if (shouldLoadOwners && (forceFresh || !cachedUsers)) {
+      tasks.push(
+        PDM_API.request('users.list', {}, { bypassCache: !!forceFresh })
+          .then(function(users) {
+            _state.usersCache = users || [];
+            populateOwnerDropdown();
+          })
+          .catch(function() {})
+      );
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
   }
 
   function populateCategoryDropdowns() {
@@ -77,11 +108,11 @@ window.PDM_DOCUMENTS = (function() {
   /**
    * 1. Buka Menu "Dokumen Saya"
    */
-  async function openMyDocumentsView() {
+  async function openMyDocumentsView(forceFresh) {
     _state.mode = 'ACTIVE';
     _state.page = 1;
-    // Jalankan metadata filter secara paralel (non-blocking) agar tabel langsung dimuat
-    refreshFilterMetadata();
+    // Jalankan metadata kategori secara paralel (non-blocking) tanpa memuat users.list yang tidak dipakai
+    refreshFilterMetadata(!!forceFresh, false);
     await fetchAndRenderTable('myDocsTableContainer', {
       status: 'ACTIVE',
       query: (document.getElementById('myDocsQuickSearch') || {}).value || '',
@@ -91,7 +122,7 @@ window.PDM_DOCUMENTS = (function() {
       limit: _state.limit,
       sortBy: _state.sortBy,
       sortDir: _state.sortDir
-    });
+    }, { bypassCache: !!forceFresh });
   }
 
   /**
@@ -100,11 +131,11 @@ window.PDM_DOCUMENTS = (function() {
   async function openSearchView() {
     _state.mode = 'SEARCH';
     _state.page = 1;
-    refreshFilterMetadata();
+    refreshFilterMetadata(false, true);
     await runAdvancedSearch(1);
   }
 
-  async function runAdvancedSearch(pageNum) {
+  async function runAdvancedSearch(pageNum, forceFresh) {
     _state.page = pageNum || 1;
     var q = (document.getElementById('searchQueryInput') || {}).value || '';
     var cat = (document.getElementById('searchCategorySelect') || {}).value || 'ALL';
@@ -129,16 +160,16 @@ window.PDM_DOCUMENTS = (function() {
       limit: _state.limit,
       sortBy: _state.sortBy,
       sortDir: _state.sortDir
-    });
+    }, { bypassCache: !!forceFresh });
   }
 
   /**
    * 3. Buka Menu "Arsip Dokumen"
    */
-  async function openArchiveView() {
+  async function openArchiveView(forceFresh) {
     _state.mode = 'ARCHIVE';
     _state.page = 1;
-    refreshFilterMetadata();
+    refreshFilterMetadata(false, false);
     await fetchAndRenderTable('archiveTableContainer', {
       status: 'ARCHIVED',
       query: (document.getElementById('archiveQuickSearch') || {}).value || '',
@@ -146,20 +177,147 @@ window.PDM_DOCUMENTS = (function() {
       limit: _state.limit,
       sortBy: 'UpdatedAt',
       sortDir: 'DESC'
-    });
+    }, { bypassCache: !!forceFresh });
+  }
+
+  function scheduleQuickSearch() {
+    if (_quickSearchTimer) clearTimeout(_quickSearchTimer);
+    _quickSearchTimer = setTimeout(function() {
+      _quickSearchTimer = null;
+      reloadCurrentMode();
+    }, 250);
+  }
+
+  function renderTableMarkup(container, res, filterParams) {
+    var items = (res && res.items) ? res.items : [];
+    var pg = (res && res.pagination) ? res.pagination : { page: 1, limit: 10, totalItems: 0, totalPages: 1 };
+    var user = PDM_AUTH.getCachedUser();
+    var isAdmin = (user && user.Role === 'ADMIN');
+    var isArchiveView = (filterParams.status === 'ARCHIVED');
+    var returnViewName = isArchiveView ? 'archive' : (_state.mode === 'SEARCH' ? 'search' : 'my-documents');
+
+    if (items.length === 0) {
+      container.setAttribute('data-state', 'empty');
+      container.innerHTML =
+        '<div class="empty-state">' +
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>' +
+          '<h4 style="color:var(--text-primary);margin-bottom:4px;">Tidak Ada Dokumen Ditemukan</h4>' +
+          '<p style="font-size:12.5px;">' +
+            (isArchiveView
+              ? 'Belum ada dokumen yang diarsipkan. Semua dokumen Anda berada dalam daftar aktif.'
+              : 'Belum ada dokumen yang sesuai dengan kriteria filter pencarian Anda.') +
+          '</p>' +
+        '</div>';
+      return;
+    }
+
+    container.setAttribute('data-state', 'ready');
+
+    var rowsHtml = items.map(function(doc) {
+      var docIdEsc = PDM_UTILS.escapeHtml(doc.DocumentID);
+      var fileNameEsc = PDM_UTILS.escapeHtml(doc.FileName);
+
+      var actionsHtml = '';
+      if (!isArchiveView) {
+        actionsHtml =
+          '<div class="action-btn-group">' +
+            '<button class="btn btn-secondary btn-sm" title="Preview Dokumen" onclick="PDM_AUTH.navigateTo(\'preview\', {documentId:\'' + docIdEsc + '\', returnView:\'' + returnViewName + '\'})">Preview</button>' +
+            '<button class="btn btn-secondary btn-sm" title="Download Dokumen" onclick="PDM_DOCUMENTS.downloadDocument(\'' + docIdEsc + '\')">Download</button>' +
+            '<button class="btn btn-secondary btn-sm" title="Edit Metadata" onclick="PDM_DOCUMENTS.openEditMetadataModal(\'' + docIdEsc + '\')">Edit</button>' +
+            '<button class="btn btn-ghost btn-sm" style="color:var(--status-yellow-text);" title="Arsipkan Dokumen (Backup Drive B tetap aman)" onclick="PDM_DOCUMENTS.promptArchiveDocument(\'' + docIdEsc + '\', \'' + fileNameEsc + '\')">Arsipkan</button>' +
+          '</div>';
+      } else {
+        actionsHtml =
+          '<div class="action-btn-group">' +
+            '<button class="btn btn-secondary btn-sm" onclick="PDM_AUTH.navigateTo(\'preview\', {documentId:\'' + docIdEsc + '\', returnView:\'archive\'})">Preview</button>' +
+            '<button class="btn btn-success btn-sm" onclick="PDM_DOCUMENTS.restoreArchivedDocument(\'' + docIdEsc + '\')">Pulihkan</button>' +
+            (isAdmin
+              ? '<button class="btn btn-danger btn-sm" onclick="PDM_DOCUMENTS.promptPermanentDelete(\'' + docIdEsc + '\', \'' + fileNameEsc + '\')">Hapus Permanen</button>'
+              : '') +
+          '</div>';
+      }
+
+      return (
+        '<tr>' +
+          '<td><span style="font-weight:600;font-size:12.5px;">' + PDM_UTILS.escapeHtml(doc.OwnerName) + '</span></td>' +
+          '<td>' +
+            '<div class="doc-name-cell">' +
+              '<a href="javascript:void(0)" onclick="PDM_AUTH.navigateTo(\'preview\', {documentId:\'' + docIdEsc + '\', returnView:\'' + returnViewName + '\'})" style="color:var(--text-primary);">' +
+                fileNameEsc +
+              '</a>' +
+            '</div>' +
+            (doc.Description ? '<div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">' + PDM_UTILS.escapeHtml(doc.Description) + '</div>' : '') +
+          '</td>' +
+          '<td><span class="badge badge-gray">' + PDM_UTILS.escapeHtml(doc.Category) + '</span></td>' +
+          '<td>' + PDM_UTILS.renderFormatBadge(doc.Format) + '</td>' +
+          '<td>' + PDM_UTILS.formatBytes(doc.FileSize) + '</td>' +
+          '<td>' + PDM_UTILS.formatDateTime(doc.CreatedAt) + '</td>' +
+          '<td>' + PDM_UTILS.renderBackupBadge(doc.BackupStatus) + '</td>' +
+          '<td>' + actionsHtml + '</td>' +
+        '</tr>'
+      );
+    }).join('');
+
+    var sortIndicator = function(col) {
+      if (_state.sortBy !== col) return ' &#8597;';
+      return _state.sortDir === 'ASC' ? ' &#8593;' : ' &#8595;';
+    };
+
+    var limitOptionsHtml = [10, 25, 50, 100].map(function(n) {
+      return '<option value="' + n + '"' + (pg.limit === n ? ' selected' : '') + '>' + n + ' baris</option>';
+    }).join('');
+
+    container.innerHTML =
+      '<div class="table-responsive">' +
+        '<table class="data-table">' +
+          '<thead>' +
+            '<tr>' +
+              '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'OwnerName\')">Pemilik' + sortIndicator('OwnerName') + '</th>' +
+              '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'FileName\')">Nama File' + sortIndicator('FileName') + '</th>' +
+              '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'Category\')">Kategori' + sortIndicator('Category') + '</th>' +
+              '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'Format\')">Format' + sortIndicator('Format') + '</th>' +
+              '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'FileSize\')">Ukuran' + sortIndicator('FileSize') + '</th>' +
+              '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'CreatedAt\')">Tanggal Upload' + sortIndicator('CreatedAt') + '</th>' +
+              '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'BackupStatus\')">Status Backup' + sortIndicator('BackupStatus') + '</th>' +
+              '<th>Aksi</th>' +
+            '</tr>' +
+          '</thead>' +
+          '<tbody>' + rowsHtml + '</tbody>' +
+        '</table>' +
+      '</div>' +
+
+      '<div class="pagination-bar">' +
+        '<div class="pagination-info">' +
+          '<span>Menampilkan halaman <strong>' + pg.page + '</strong> dari <strong>' + pg.totalPages + '</strong> (Total <strong>' + pg.totalItems + '</strong> dokumen)</span>' +
+          '<select class="form-control" style="width:auto;padding:5px 10px;font-size:12px;" onchange="PDM_DOCUMENTS.changePageLimit(this.value)">' +
+            limitOptionsHtml +
+          '</select>' +
+        '</div>' +
+        '<div class="pagination-controls">' +
+          '<button class="btn btn-secondary btn-sm" ' + (pg.page <= 1 ? 'disabled' : '') + ' onclick="PDM_DOCUMENTS.goToPage(' + (pg.page - 1) + ')">Sebelumnya</button>' +
+          '<button class="btn btn-secondary btn-sm" ' + (pg.page >= pg.totalPages ? 'disabled' : '') + ' onclick="PDM_DOCUMENTS.goToPage(' + (pg.page + 1) + ')">Berikutnya</button>' +
+        '</div>' +
+      '</div>';
   }
 
   /**
    * Mengambil data dokumen dari API dan merender tabel lengkap dengan sorting & pagination
+   * Dilengkapi fast-path cache (0 ms), stale-while-revalidate cerdas, dan sequence guard anti race condition.
    */
-  async function fetchAndRenderTable(containerId, filterParams) {
+  async function fetchAndRenderTable(containerId, filterParams, options) {
     var container = document.getElementById(containerId);
     if (!container) return;
 
-    var hasCached = (window.PDM_API && typeof PDM_API.getCached === 'function')
-      ? !!PDM_API.getCached('documents.list', filterParams)
-      : false;
-    if (!hasCached && !container.innerHTML.trim()) {
+    options = options || {};
+    var seq = ++_loadSeq;
+    var cached = (!options.bypassCache && window.PDM_API && typeof PDM_API.getCached === 'function')
+      ? PDM_API.getCached('documents.list', filterParams)
+      : null;
+
+    if (cached) {
+      renderTableMarkup(container, cached, filterParams);
+    } else if (!container.innerHTML.trim() || container.getAttribute('data-state') === 'error') {
+      container.setAttribute('data-state', 'loading');
       container.innerHTML =
         '<div class="empty-state" style="padding:32px 16px;">' +
           '<p style="color:var(--text-secondary);font-weight:600;">Memuat daftar dokumen...</p>' +
@@ -167,116 +325,23 @@ window.PDM_DOCUMENTS = (function() {
     }
 
     try {
-      var res = await PDM_API.request('documents.list', filterParams);
-      var items = res.items || [];
-      var pg = res.pagination || { page: 1, limit: 10, totalItems: 0, totalPages: 1 };
-      var user = PDM_AUTH.getCachedUser();
-      var isAdmin = (user && user.Role === 'ADMIN');
-      var isArchiveView = (filterParams.status === 'ARCHIVED');
-      var returnViewName = isArchiveView ? 'archive' : (_state.mode === 'SEARCH' ? 'search' : 'my-documents');
-
-      if (items.length === 0) {
-        container.innerHTML =
-          '<div class="empty-state">' +
-            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>' +
-            '<h4 style="color:var(--text-primary);margin-bottom:4px;">Tidak Ada Dokumen Ditemukan</h4>' +
-            '<p style="font-size:12.5px;">' +
-              (isArchiveView
-                ? 'Belum ada dokumen yang diarsipkan. Semua dokumen Anda berada dalam daftar aktif.'
-                : 'Belum ada dokumen yang sesuai dengan kriteria filter pencarian Anda.') +
-            '</p>' +
-          '</div>';
-        return;
-      }
-
-      var rowsHtml = items.map(function(doc) {
-        var docIdEsc = PDM_UTILS.escapeHtml(doc.DocumentID);
-        var fileNameEsc = PDM_UTILS.escapeHtml(doc.FileName);
-
-        var actionsHtml = '';
-        if (!isArchiveView) {
-          actionsHtml =
-            '<div class="action-btn-group">' +
-              '<button class="btn btn-secondary btn-sm" title="Preview Dokumen" onclick="PDM_AUTH.navigateTo(\'preview\', {documentId:\'' + docIdEsc + '\', returnView:\'' + returnViewName + '\'})">Preview</button>' +
-              '<button class="btn btn-secondary btn-sm" title="Download Dokumen" onclick="PDM_DOCUMENTS.downloadDocument(\'' + docIdEsc + '\')">Download</button>' +
-              '<button class="btn btn-secondary btn-sm" title="Edit Metadata" onclick="PDM_DOCUMENTS.openEditMetadataModal(\'' + docIdEsc + '\')">Edit</button>' +
-              '<button class="btn btn-ghost btn-sm" style="color:var(--status-yellow-text);" title="Arsipkan Dokumen (Backup Drive B tetap aman)" onclick="PDM_DOCUMENTS.promptArchiveDocument(\'' + docIdEsc + '\', \'' + fileNameEsc + '\')">Arsipkan</button>' +
-            '</div>';
-        } else {
-          actionsHtml =
-            '<div class="action-btn-group">' +
-              '<button class="btn btn-secondary btn-sm" onclick="PDM_AUTH.navigateTo(\'preview\', {documentId:\'' + docIdEsc + '\', returnView:\'archive\'})">Preview</button>' +
-              '<button class="btn btn-success btn-sm" onclick="PDM_DOCUMENTS.restoreArchivedDocument(\'' + docIdEsc + '\')">Pulihkan</button>' +
-              (isAdmin
-                ? '<button class="btn btn-danger btn-sm" onclick="PDM_DOCUMENTS.promptPermanentDelete(\'' + docIdEsc + '\', \'' + fileNameEsc + '\')">Hapus Permanen</button>'
-                : '') +
-            '</div>';
+      var res = await PDM_API.request('documents.list', filterParams, {
+        bypassCache: !!options.bypassCache,
+        revalidate: true,
+        minRevalidateAgeMs: 15000,
+        onRevalidate: function(freshRes) {
+          if (seq !== _loadSeq) return;
+          renderTableMarkup(container, freshRes, filterParams);
         }
-
-        return (
-          '<tr>' +
-            '<td><span style="font-weight:600;font-size:12.5px;">' + PDM_UTILS.escapeHtml(doc.OwnerName) + '</span></td>' +
-            '<td>' +
-              '<div class="doc-name-cell">' +
-                '<a href="javascript:void(0)" onclick="PDM_AUTH.navigateTo(\'preview\', {documentId:\'' + docIdEsc + '\', returnView:\'' + returnViewName + '\'})" style="color:var(--text-primary);">' +
-                  fileNameEsc +
-                '</a>' +
-              '</div>' +
-              (doc.Description ? '<div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">' + PDM_UTILS.escapeHtml(doc.Description) + '</div>' : '') +
-            '</td>' +
-            '<td><span class="badge badge-gray">' + PDM_UTILS.escapeHtml(doc.Category) + '</span></td>' +
-            '<td>' + PDM_UTILS.renderFormatBadge(doc.Format) + '</td>' +
-            '<td>' + PDM_UTILS.formatBytes(doc.FileSize) + '</td>' +
-            '<td>' + PDM_UTILS.formatDateTime(doc.CreatedAt) + '</td>' +
-            '<td>' + PDM_UTILS.renderBackupBadge(doc.BackupStatus) + '</td>' +
-            '<td>' + actionsHtml + '</td>' +
-          '</tr>'
-        );
-      }).join('');
-
-      var sortIndicator = function(col) {
-        if (_state.sortBy !== col) return ' &#8597;';
-        return _state.sortDir === 'ASC' ? ' &#8593;' : ' &#8595;';
-      };
-
-      var limitOptionsHtml = [10, 25, 50, 100].map(function(n) {
-        return '<option value="' + n + '"' + (pg.limit === n ? ' selected' : '') + '>' + n + ' baris</option>';
-      }).join('');
-
-      container.innerHTML =
-        '<div class="table-responsive">' +
-          '<table class="data-table">' +
-            '<thead>' +
-              '<tr>' +
-                '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'OwnerName\')">Pemilik' + sortIndicator('OwnerName') + '</th>' +
-                '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'FileName\')">Nama File' + sortIndicator('FileName') + '</th>' +
-                '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'Category\')">Kategori' + sortIndicator('Category') + '</th>' +
-                '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'Format\')">Format' + sortIndicator('Format') + '</th>' +
-                '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'FileSize\')">Ukuran' + sortIndicator('FileSize') + '</th>' +
-                '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'CreatedAt\')">Tanggal Upload' + sortIndicator('CreatedAt') + '</th>' +
-                '<th class="sortable" onclick="PDM_DOCUMENTS.changeSort(\'BackupStatus\')">Status Backup' + sortIndicator('BackupStatus') + '</th>' +
-                '<th>Aksi</th>' +
-              '</tr>' +
-            '</thead>' +
-            '<tbody>' + rowsHtml + '</tbody>' +
-          '</table>' +
-        '</div>' +
-
-        '<div class="pagination-bar">' +
-          '<div class="pagination-info">' +
-            '<span>Menampilkan halaman <strong>' + pg.page + '</strong> dari <strong>' + pg.totalPages + '</strong> (Total <strong>' + pg.totalItems + '</strong> dokumen)</span>' +
-            '<select class="form-control" style="width:auto;padding:5px 10px;font-size:12px;" onchange="PDM_DOCUMENTS.changePageLimit(this.value)">' +
-              limitOptionsHtml +
-            '</select>' +
-          '</div>' +
-          '<div class="pagination-controls">' +
-            '<button class="btn btn-secondary btn-sm" ' + (pg.page <= 1 ? 'disabled' : '') + ' onclick="PDM_DOCUMENTS.goToPage(' + (pg.page - 1) + ')">Sebelumnya</button>' +
-            '<button class="btn btn-secondary btn-sm" ' + (pg.page >= pg.totalPages ? 'disabled' : '') + ' onclick="PDM_DOCUMENTS.goToPage(' + (pg.page + 1) + ')">Berikutnya</button>' +
-          '</div>' +
-        '</div>';
-
+      });
+      if (seq !== _loadSeq) return;
+      renderTableMarkup(container, res, filterParams);
     } catch (err) {
-      container.innerHTML = '<div class="empty-state"><p style="color:var(--status-red-text);">' + PDM_UTILS.escapeHtml(err.message) + '</p></div>';
+      if (seq !== _loadSeq) return;
+      if (!cached) {
+        container.setAttribute('data-state', 'error');
+        container.innerHTML = '<div class="empty-state"><p style="color:var(--status-red-text);">' + PDM_UTILS.escapeHtml(err.message) + '</p></div>';
+      }
     }
   }
 
@@ -488,6 +553,7 @@ window.PDM_DOCUMENTS = (function() {
     changePageLimit: changePageLimit,
     goToPage: goToPage,
     reloadCurrentMode: reloadCurrentMode,
+    scheduleQuickSearch: scheduleQuickSearch,
     downloadDocument: downloadDocument,
     openEditMetadataModal: openEditMetadataModal,
     saveMetadataChanges: saveMetadataChanges,

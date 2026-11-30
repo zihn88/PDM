@@ -56,9 +56,27 @@ window.PDM_DASHBOARD = (function() {
     }
 
     try {
+      // Jika startup app.bootstrap sedang berjalan dan cache belum tersedia, tunggu bootstrap
+      // agar tidak mengirim request dashboard.stats dobel ke GAS saat awal buka aplikasi.
+      if (!forceFresh && !cached && window.PDM_AUTH && typeof PDM_AUTH.getBootstrapPromise === 'function') {
+        var bootPromise = PDM_AUTH.getBootstrapPromise();
+        if (bootPromise) {
+          try { await bootPromise; } catch (e) {}
+          if (seq !== _loadSeq) return;
+          var afterBootCached = (window.PDM_API && typeof PDM_API.getCached === 'function')
+            ? PDM_API.getCached('dashboard.stats', {})
+            : null;
+          if (afterBootCached) {
+            renderDashboard(container, afterBootCached);
+            return;
+          }
+        }
+      }
+
       var stats = await PDM_API.request('dashboard.stats', {}, {
         bypassCache: !!forceFresh,
         revalidate: true,
+        minRevalidateAgeMs: 15000,
         onRevalidate: function(freshStats) {
           // Abaikan jika sudah ada navigasi/request baru (anti race condition)
           if (seq !== _loadSeq) return;

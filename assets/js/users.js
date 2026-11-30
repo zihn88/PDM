@@ -9,16 +9,52 @@
 window.PDM_USERS = (function() {
 
   var _usersList = [];
+  var _loadSeq = 0;
 
-  async function loadUsersManagement() {
+  async function loadUsersManagement(forceFresh) {
     var container = document.getElementById('usersTableContainer');
     if (!container) return;
 
+    var seq = ++_loadSeq;
+    var cached = (!forceFresh && window.PDM_API && typeof PDM_API.getCached === 'function')
+      ? PDM_API.getCached('users.list', {})
+      : null;
+
+    if (cached) {
+      _usersList = cached;
+      renderUsersTable(container, _usersList);
+    } else if (!container.innerHTML.trim() || container.getAttribute('data-state') === 'error') {
+      container.setAttribute('data-state', 'loading');
+      container.innerHTML =
+        '<div class="empty-state" style="padding:32px 16px;">' +
+          '<p style="color:var(--text-secondary);font-weight:600;">Memuat daftar pengguna...</p>' +
+        '</div>';
+    }
+
     try {
-      _usersList = await PDM_API.request('users.list', {});
+      _usersList = await PDM_API.request('users.list', {}, {
+        bypassCache: !!forceFresh,
+        revalidate: true,
+        minRevalidateAgeMs: 15000,
+        onRevalidate: function(freshUsers) {
+          if (seq !== _loadSeq) return;
+          _usersList = freshUsers || [];
+          renderUsersTable(container, _usersList);
+        }
+      });
+      if (seq !== _loadSeq) return;
+      container.setAttribute('data-state', 'ready');
       renderUsersTable(container, _usersList);
     } catch (err) {
-      container.innerHTML = '<div class="empty-state"><p style="color:var(--status-red-text);">' + PDM_UTILS.escapeHtml(err.message) + '</p></div>';
+      if (seq !== _loadSeq) return;
+      if (!cached) {
+        container.setAttribute('data-state', 'error');
+        container.innerHTML =
+          '<div class="empty-state">' +
+            '<p style="color:var(--status-red-text);">' + PDM_UTILS.escapeHtml(err.message) + '</p>' +
+            '<button class="btn btn-primary btn-sm" style="margin-top:12px;" onclick="PDM_USERS.loadUsersManagement(true)">Coba Lagi</button>' +
+          '</div>';
+      }
     }
   }
 
@@ -150,7 +186,7 @@ window.PDM_USERS = (function() {
         PDM_UTILS.showToast('Pengguna Diperbarui', 'Data akun ' + nama.toUpperCase() + ' berhasil disimpan.', 'success');
       }
       document.getElementById('userFormModal').classList.remove('open');
-      loadUsersManagement();
+      loadUsersManagement(true);
     } catch (err) {
       PDM_UTILS.showToast('Gagal Menyimpan Pengguna', err.message, 'error');
     }
@@ -160,7 +196,7 @@ window.PDM_USERS = (function() {
     try {
       var updated = await PDM_API.request('users.toggleStatus', { UserID: userId });
       PDM_UTILS.showToast('Status Diubah', 'Status akun ' + updated.Nama + ' kini ' + updated.Status + '.', 'success');
-      loadUsersManagement();
+      loadUsersManagement(true);
     } catch (err) {
       PDM_UTILS.showToast('Gagal Mengubah Status', err.message, 'error');
     }
