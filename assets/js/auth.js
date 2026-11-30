@@ -49,13 +49,21 @@ window.PDM_AUTH = (function() {
     return data;
   }
 
-  async function logout() {
-    try {
-      await PDM_API.request('auth.logout', {});
-    } catch (e) {}
+  function logout() {
+    var token = getToken();
+    _bootstrapPromise = null;
+
+    // 1. Kirim pencabutan sesi ke server secara non-blocking (sendBeacon / keepalive)
+    if (window.PDM_API && typeof PDM_API.sendLogoutBeacon === 'function') {
+      PDM_API.sendLogoutBeacon(token);
+    } else if (window.PDM_API && typeof PDM_API.clearCache === 'function') {
+      PDM_API.clearCache();
+    }
+
+    // 2. Hapus kredensial sesi lokal & arahkan instan (0 ms) ke halaman login
     localStorage.removeItem(PDM_CONFIG.STORAGE_KEYS.SESSION_TOKEN);
     localStorage.removeItem(PDM_CONFIG.STORAGE_KEYS.SESSION_USER);
-    window.location.href = 'login.html';
+    window.location.replace('login.html');
   }
 
   var _bootstrapPromise = null;

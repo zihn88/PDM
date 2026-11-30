@@ -1674,8 +1674,54 @@ window.PDM_API = (function() {
     throw new Error('Action tidak dikenali: ' + action);
   }
 
+  /**
+   * Mengirim sinyal logout ke backend GAS secara non-blocking (sendBeacon / keepalive fetch)
+   * agar sesi tetap dicabut di server tanpa membuat pengguna menunggu round-trip GAS.
+   */
+  function sendLogoutBeacon(token) {
+    _memoryCache = {};
+    _inFlightRequests = {};
+    clearSessionStorageCache();
+
+    if (!token) return;
+
+    if (!PDM_UTILS.isLiveGasMode()) {
+      try {
+        executeEmulatorAction('auth.logout', token, {});
+      } catch (e) {}
+      return;
+    }
+
+    var endpointUrl = PDM_UTILS.getGasEndpointUrl();
+    var bodyStr = JSON.stringify({
+      action: 'auth.logout',
+      token: token,
+      payload: {}
+    });
+
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        var blob = new Blob([bodyStr], { type: 'text/plain;charset=utf-8' });
+        if (navigator.sendBeacon(endpointUrl, blob)) {
+          return;
+        }
+      }
+    } catch (e) {}
+
+    try {
+      fetch(endpointUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: bodyStr,
+        redirect: 'follow',
+        keepalive: true
+      }).catch(function() {});
+    } catch (e) {}
+  }
+
   return {
     request: request,
+    sendLogoutBeacon: sendLogoutBeacon,
     getCached: getFromMemoryCache,
     seedCache: setMemoryCache,
     invalidateCache: invalidateCache,
