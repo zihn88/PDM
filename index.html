@@ -147,7 +147,7 @@
             <div class="filter-toolbar">
               <div class="search-box">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                <input type="text" id="myDocsQuickSearch" class="form-control" placeholder="Cari cepat nama file atau ID dokumen..." oninput="PDM_DOCUMENTS.reloadCurrentMode()" />
+                <input type="text" id="myDocsQuickSearch" class="form-control" placeholder="Cari cepat nama file atau ID dokumen..." oninput="PDM_DOCUMENTS.scheduleQuickSearch()" />
               </div>
 
               <select id="myDocsCategoryFilter" class="form-control dynamic-category-select" data-include-all="true" style="width:auto;" onchange="PDM_DOCUMENTS.reloadCurrentMode()">
@@ -161,7 +161,7 @@
                 <option value="PNG">PNG</option>
               </select>
 
-              <button type="button" class="btn btn-secondary btn-sm" onclick="PDM_DOCUMENTS.openMyDocumentsView()">Segarkan</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="PDM_DOCUMENTS.openMyDocumentsView(true)">Segarkan</button>
             </div>
 
             <div id="myDocsTableContainer"></div>
@@ -345,7 +345,7 @@
                   Dokumen di bawah ini dipindahkan ke Folder Arsip Google Drive A dan disembunyikan dari daftar aktif. Salinan cadangan di Google Drive B <strong>tidak pernah dihapus otomatis</strong>.
                 </div>
               </div>
-              <input type="text" id="archiveQuickSearch" class="form-control" style="max-width:260px;" placeholder="Cari dokumen di arsip..." oninput="PDM_DOCUMENTS.openArchiveView()" />
+              <input type="text" id="archiveQuickSearch" class="form-control" style="max-width:260px;" placeholder="Cari dokumen di arsip..." oninput="PDM_DOCUMENTS.scheduleQuickSearch()" />
             </div>
           </div>
 
@@ -691,16 +691,16 @@
   </div>
 
   <!-- Scripts -->
-  <script src="assets/js/config.js?v=2.4.2"></script>
-  <script src="assets/js/api.js?v=2.4.2"></script>
-  <script src="assets/js/auth.js?v=2.4.2"></script>
-  <script src="assets/js/dashboard.js?v=2.4.3"></script>
-  <script src="assets/js/documents.js?v=2.4.2"></script>
-  <script src="assets/js/upload.js?v=2.4.2"></script>
-  <script src="assets/js/preview.js?v=2.4.2"></script>
-  <script src="assets/js/backup.js?v=2.4.2"></script>
-  <script src="assets/js/users.js?v=2.4.2"></script>
-  <script src="assets/js/settings.js?v=2.4.2"></script>
+  <script src="assets/js/config.js?v=2.5.0"></script>
+  <script src="assets/js/api.js?v=2.5.0"></script>
+  <script src="assets/js/auth.js?v=2.5.0"></script>
+  <script src="assets/js/dashboard.js?v=2.5.0"></script>
+  <script src="assets/js/documents.js?v=2.5.0"></script>
+  <script src="assets/js/upload.js?v=2.5.0"></script>
+  <script src="assets/js/preview.js?v=2.5.0"></script>
+  <script src="assets/js/backup.js?v=2.5.0"></script>
+  <script src="assets/js/users.js?v=2.5.0"></script>
+  <script src="assets/js/settings.js?v=2.5.0"></script>
   <script>
     (async function() {
       var user = await PDM_AUTH.guardMainApp();
